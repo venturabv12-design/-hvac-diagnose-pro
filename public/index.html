@@ -12452,6 +12452,23 @@ async function sendChat(){
       var _px=_mpWarrantyExtras(text||'',[]);
       if(_px&&(_px.lastName||_px.zip||_px.state))mpUnitLearn(_px);
     }catch(_puErr){}
+    // SAFETY NET — "just tell me the warranty." If Mike's OWN reply pointed the tech at a
+    // manufacturer warranty-lookup link but a real serial is now on the table (learned from
+    // his answer just above, or from before), pull the ACTUAL registration right here instead
+    // of making him tap a link and come back. The human move: he asked, Mike answers — not
+    // Mike hands him homework. Path B above already catches explicit "check the warranty"
+    // asks and returns before the AI call; this only fires on the case that slipped through —
+    // Mike VOLUNTEERING a link (Brandon's Goodman screenshot, 2026-11-23). Goodman/Lennox
+    // still get asked for the homeowner's last name by mpWarrantyRun — that is their registry
+    // rule, not a Mike limit.
+    try{
+      if(currentUser&&typeof response==='string'&&/warranty[- ]?lookup/i.test(response)
+         &&mpUnit().serial&&typeof mpWarrantyRun==='function'
+         &&(!window._mpWarrantyAutoAt||Date.now()-window._mpWarrantyAutoAt>4000)){
+        window._mpWarrantyAutoAt=Date.now();
+        mpWarrantyRun(mpUnit());
+      }
+    }catch(_wsnet){}
     // Mike draws on request — when the tech EXPLICITLY asks Mike to draw/sketch/create a
     // diagram or illustration, generate the visual after his reply. Narrow verbs only, so a
     // normal question ("what's this code") never trips it. (The broad camera-side detector

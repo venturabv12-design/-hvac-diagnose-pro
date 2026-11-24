@@ -12464,6 +12464,7 @@ async function sendChat(){
     try{
       if(currentUser&&typeof response==='string'&&/warranty[- ]?lookup/i.test(response)
          &&mpUnit().serial&&typeof mpWarrantyRun==='function'
+         &&!window._mpPendingWarranty
          &&(!window._mpWarrantyAutoAt||Date.now()-window._mpWarrantyAutoAt>4000)){
         window._mpWarrantyAutoAt=Date.now();
         mpWarrantyRun(mpUnit());
@@ -15933,7 +15934,7 @@ function stopListening(){
 // ── CHAT DICTATION (talk → types into the box → you review → you hit send) ──
 // Deliberately separate from voice mode: this NEVER auto-sends and NEVER makes
 // Mike talk back. It only fills #chatInput so the tech can read it and send.
-var _dictRec=null,_dictActive=false,_dictBase='';
+var _dictRec=null,_dictActive=false,_dictBase='',_dictFinal='';
 function toggleDictation(){
   if(_dictActive){stopDictation();return;}
   startDictation();
@@ -15945,35 +15946,41 @@ function startDictation(){
   if(!SR){if(inp){inp.setAttribute('placeholder','Dictation not supported here — use the keyboard mic');}return;}
   try{if(typeof stopListening==='function')stopListening();}catch(_e){}
   try{if(_dictRec)_dictRec.stop();}catch(_e){}
-  _dictBase=(inp&&inp.value)?inp.value.replace(/\s+$/,'')+' ':'';
+  // Whatever the tech already typed stays as the base; dictation appends after it.
+  _dictBase=(inp&&inp.value)?inp.value.replace(/\s+$/,''):'';
+  _dictFinal='';
   _dictActive=true;
   _dictRec=new SR();
   _dictRec.continuous=true;
   _dictRec.interimResults=true;
   _dictRec.onstart=function(){if(btn){btn.classList.add('mic-listening');}if(inp){inp.setAttribute('placeholder','Listening… talk, then hit send');}};
+  // Append ONLY the new results since the last event (resultIndex) — rereading the whole
+  // cumulative list, or restarting and re-folding the value, is what doubled the text
+  // ("In myDo you remember...thisLast..." — Brandon, live test 2026-11-23). Finals
+  // accumulate into _dictFinal; the live interim is shown on top but never committed twice.
   _dictRec.onresult=function(e){
-    var fin='',itm='';
-    for(var i=0;i<e.results.length;i++){
-      if(e.results[i].isFinal)fin+=e.results[i][0].transcript;
-      else itm+=e.results[i][0].transcript;
+    var itm='';
+    for(var i=e.resultIndex;i<e.results.length;i++){
+      var tr=(e.results[i][0]&&e.results[i][0].transcript)||'';
+      if(e.results[i].isFinal){ _dictFinal+=(_dictFinal?' ':'')+tr.trim(); }
+      else { itm+=tr; }
     }
     if(inp){
-      inp.value=(_dictBase+fin+itm).replace(/\s+/g,' ');
+      var joined=[_dictBase,_dictFinal,itm.trim()].filter(Boolean).join(' ');
+      inp.value=joined.replace(/\s+/g,' ');
       inp.style.height='auto';inp.style.height=Math.min(inp.scrollHeight,120)+'px';
     }
   };
   _dictRec.onerror=function(ev){
     if(ev&&(ev.error==='not-allowed'||ev.error==='service-not-allowed')){if(inp){inp.setAttribute('placeholder','Mic permission needed');}stopDictation();}
   };
+  // No auto-restart. iOS force-ends after a pause; restarting re-recognised the tail and
+  // duplicated it. One tap = one burst — he taps the mic again to add more, and the
+  // committed finals are preserved in the box either way.
   _dictRec.onend=function(){
-    // iOS force-ends mid-sentence. If the tech hasn't tapped off and the screen is
-    // still live, fold what we heard into the base and relisten so it continues.
-    if(_dictActive&&!document.hidden){
-      _dictBase=(inp&&inp.value)?inp.value.replace(/\s+$/,'')+' ':_dictBase;
-      try{_dictRec.start();}catch(_e){stopDictation();}
-    }else{
-      if(btn){btn.classList.remove('mic-listening');}
-    }
+    _dictActive=false;
+    if(btn){btn.classList.remove('mic-listening');}
+    if(inp){inp.value=(inp.value||'').replace(/\s+/g,' ').trim();inp.setAttribute('placeholder','Ask Mike anything…');}
   };
   try{_dictRec.start();}catch(_e){_dictActive=false;if(btn){btn.classList.remove('mic-listening');}}
 }

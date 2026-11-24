@@ -3884,7 +3884,8 @@ body[data-mode="contractor"] .v2-msg-mike .time,body[data-mode="contractor"] .v2
         <div id="chatAttachPreview" style="display:none;align-items:center;gap:8px;padding:6px 10px;background:rgba(199,85,59,.08);border:1px solid rgba(199,85,59,.2);border-radius:8px;margin-bottom:8px;font-size:13px;font-weight:600;color:var(--rust);"></div>
         <div class="chat-input-row">
           <label for="chatFileInput" class="chat-attach-btn" title="Attach">&#x1F4CE;</label>
-          <textarea id="chatInput" placeholder="Ask Mike anything&hellip;" rows="1" maxlength="8000" onkeydown="handleChatKey(event)" onfocus="setTimeout(scrollToBottom,300)" oninput="this.style.height='auto';this.style.height=Math.min(this.scrollHeight,120)+'px'"></textarea>
+          <button id="dictateBtn" type="button" onclick="toggleDictation()" class="chat-attach-btn" title="Talk to type" aria-label="Dictate — talk to type">&#x1F3A4;</button>
+          <textarea id="chatInput" placeholder="Ask Mike anything&hellip;" rows="1" maxlength="8000" autocomplete="off" autocapitalize="sentences" onkeydown="handleChatKey(event)" onfocus="setTimeout(scrollToBottom,300)" oninput="this.style.height='auto';this.style.height=Math.min(this.scrollHeight,120)+'px'"></textarea>
           <span id="chatCharCount" style="display:none;font-size:10px;color:var(--gray-400);align-self:center;white-space:nowrap;"></span>
           <button onclick="sendChat()" id="chatSendBtn" class="send-btn">&#x279E;</button>
         </div>
@@ -12451,6 +12452,23 @@ async function sendChat(){
       var _px=_mpWarrantyExtras(text||'',[]);
       if(_px&&(_px.lastName||_px.zip||_px.state))mpUnitLearn(_px);
     }catch(_puErr){}
+    // SAFETY NET — "just tell me the warranty." If Mike's OWN reply pointed the tech at a
+    // manufacturer warranty-lookup link but a real serial is now on the table (learned from
+    // his answer just above, or from before), pull the ACTUAL registration right here instead
+    // of making him tap a link and come back. The human move: he asked, Mike answers — not
+    // Mike hands him homework. Path B above already catches explicit "check the warranty"
+    // asks and returns before the AI call; this only fires on the case that slipped through —
+    // Mike VOLUNTEERING a link (Brandon's Goodman screenshot, 2026-11-23). Goodman/Lennox
+    // still get asked for the homeowner's last name by mpWarrantyRun — that is their registry
+    // rule, not a Mike limit.
+    try{
+      if(currentUser&&typeof response==='string'&&/warranty[- ]?lookup/i.test(response)
+         &&mpUnit().serial&&typeof mpWarrantyRun==='function'
+         &&(!window._mpWarrantyAutoAt||Date.now()-window._mpWarrantyAutoAt>4000)){
+        window._mpWarrantyAutoAt=Date.now();
+        mpWarrantyRun(mpUnit());
+      }
+    }catch(_wsnet){}
     // Mike draws on request — when the tech EXPLICITLY asks Mike to draw/sketch/create a
     // diagram or illustration, generate the visual after his reply. Narrow verbs only, so a
     // normal question ("what's this code") never trips it. (The broad camera-side detector
@@ -12529,7 +12547,10 @@ async function sendChat(){
     resetChatSendButton();
     if(!voiceMode){
       isMikeSpeaking=false;
-      try{input.focus();}catch(_f){}
+      // Don't re-focus the input on touch devices — it forces the on-screen keyboard
+      // back up after every Mike reply. Desktop (fine pointer) keeps the convenience.
+      var _coarse=window.matchMedia&&window.matchMedia('(pointer: coarse)').matches;
+      if(!_coarse){try{input.focus();}catch(_f){}}
     }
     // In voice mode: isMikeSpeaking stays true until _playNextInQueue finishes
   }
@@ -15907,6 +15928,62 @@ function stopListening(){
   }
   var micBtn=document.getElementById('micBtn');
   if(micBtn){micBtn.classList.remove('mic-listening');micBtn.textContent='🎙️';}
+}
+
+// ── CHAT DICTATION (talk → types into the box → you review → you hit send) ──
+// Deliberately separate from voice mode: this NEVER auto-sends and NEVER makes
+// Mike talk back. It only fills #chatInput so the tech can read it and send.
+var _dictRec=null,_dictActive=false,_dictBase='';
+function toggleDictation(){
+  if(_dictActive){stopDictation();return;}
+  startDictation();
+}
+function startDictation(){
+  var SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+  var inp=document.getElementById('chatInput');
+  var btn=document.getElementById('dictateBtn');
+  if(!SR){if(inp){inp.setAttribute('placeholder','Dictation not supported here — use the keyboard mic');}return;}
+  try{if(typeof stopListening==='function')stopListening();}catch(_e){}
+  try{if(_dictRec)_dictRec.stop();}catch(_e){}
+  _dictBase=(inp&&inp.value)?inp.value.replace(/\s+$/,'')+' ':'';
+  _dictActive=true;
+  _dictRec=new SR();
+  _dictRec.continuous=true;
+  _dictRec.interimResults=true;
+  _dictRec.onstart=function(){if(btn){btn.classList.add('mic-listening');}if(inp){inp.setAttribute('placeholder','Listening… talk, then hit send');}};
+  _dictRec.onresult=function(e){
+    var fin='',itm='';
+    for(var i=0;i<e.results.length;i++){
+      if(e.results[i].isFinal)fin+=e.results[i][0].transcript;
+      else itm+=e.results[i][0].transcript;
+    }
+    if(inp){
+      inp.value=(_dictBase+fin+itm).replace(/\s+/g,' ');
+      inp.style.height='auto';inp.style.height=Math.min(inp.scrollHeight,120)+'px';
+    }
+  };
+  _dictRec.onerror=function(ev){
+    if(ev&&(ev.error==='not-allowed'||ev.error==='service-not-allowed')){if(inp){inp.setAttribute('placeholder','Mic permission needed');}stopDictation();}
+  };
+  _dictRec.onend=function(){
+    // iOS force-ends mid-sentence. If the tech hasn't tapped off and the screen is
+    // still live, fold what we heard into the base and relisten so it continues.
+    if(_dictActive&&!document.hidden){
+      _dictBase=(inp&&inp.value)?inp.value.replace(/\s+$/,'')+' ':_dictBase;
+      try{_dictRec.start();}catch(_e){stopDictation();}
+    }else{
+      if(btn){btn.classList.remove('mic-listening');}
+    }
+  };
+  try{_dictRec.start();}catch(_e){_dictActive=false;if(btn){btn.classList.remove('mic-listening');}}
+}
+function stopDictation(){
+  _dictActive=false;
+  try{if(_dictRec)_dictRec.stop();}catch(_e){}
+  var inp=document.getElementById('chatInput');
+  var btn=document.getElementById('dictateBtn');
+  if(btn){btn.classList.remove('mic-listening');}
+  if(inp){inp.value=(inp.value||'').replace(/\s+/g,' ').trim();inp.setAttribute('placeholder','Ask Mike anything…');}
 }
 
 function toggleMic(){

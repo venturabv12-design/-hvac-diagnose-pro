@@ -11865,6 +11865,161 @@ function _fetchWeather(lat,lon){
 // favorites). The underlying qa*/askMike*/mpOpenTool action functions are unchanged —
 // they're invoked from the drawer's registry run: handlers instead of the dropdown.
 
+// ── PHOTO ZOOM ("zoom in and show me") ───────────────────────────────────────
+// Mike used to answer "can't crop into your photo" and describe the spot in words. Now,
+// while the tech's photo is in the conversation, Mike may end a reply with one marker line
+//   ZOOM:{"x":0.10,"y":0.05,"w":0.20,"h":0.15,"label":"TEST pins"}
+// (a box around the part, as fractions of the photo). The app peels that line off, cuts
+// in on the tech's OWN photo and rings the spot. If Mike cannot actually see the part he
+// sends no marker and asks for one closer picture instead — he never guesses a location.
+var MK_ZOOM_PROMPT='\n\nPHOTO POINTING: the tech\'s photo is in this conversation and the app CAN zoom into it for him. Never say you cannot crop or zoom a photo. When you tell him where a specific part, terminal, pin, wire, label or component is in his photo -- or he asks you to show, zoom, point to or circle it -- and you can actually SEE that thing in the photo, end your reply with one final line, exactly in this form: ZOOM:{"x":0.00,"y":0.00,"w":0.00,"h":0.00,"label":"short name"} where x,y is the top-left corner of a tight box around the part and w,h is its size, each a fraction from 0 to 1 of the photo width and height. One ZOOM line at most, always about the most recent photo, and still say in words where it is. The ZOOM line IS the zoom -- the app shows him the close-up the moment you send it. So when he asks you to zoom in, show, point to or circle something you can see, send the ZOOM line in THAT reply, even if you already pointed it out earlier: never offer to crop or zoom later, never ask whether he wants a close-up, never say you will get him one. Do not mention the ZOOM line or coordinates in your words. IF YOU CANNOT ACTUALLY SEE IT -- too far away, blurry, dark, glare, something in the way, a crowded board where you cannot tell one part from the next, or a label you cannot read -- do NOT guess and do NOT send a ZOOM line. Say in one short sentence what you cannot make out and ask for ONE closer, sharper photo, telling him exactly what to fill the frame with (for example: "get me a close-up of the top-left corner of that board, straight on, with your light on it"). This goes for every photo, not only boards: whenever your answer depends on something you cannot read clearly -- a data plate, wiring, a gauge, a code light, a part number -- ask for a better picture rather than guess. If you CAN read it, do not ask; just answer.';
+// The tech is asking to be shown a spot in the photo he already sent.
+var MK_ZOOM_ASK_RE=/\b(zoom|show me|point (to|at|it|that)|circle|crop|close.?up|highlight|where(\'s| is| are| do| does) (the|that|this|those|it|my|i)|which (one|pin|pins|wire|terminal|part|connector|plug))\b/i;
+function mkZoomPhotoInHistory(hist){
+  try{
+    if(!window._mkZoomPhoto||!hist)return false;
+    for(var i=0;i<hist.length;i++){
+      var c=hist[i]&&hist[i].content;
+      if(Array.isArray(c)){for(var j=0;j<c.length;j++){if(c[j]&&c[j].type==='image')return true;}}
+    }
+  }catch(e){}
+  return false;
+}
+// Peel the marker off Mike's reply. Always strips it (a marker must never be shown or
+// spoken); returns the box only when every number is sane.
+function mkZoomTake(resp){
+  var out={text:resp,box:null};
+  if(typeof resp!=='string'||resp.indexOf('ZOOM')===-1)return out;
+  var m=resp.match(/\[?ZOOM\]?\s*:\s*(\{[^{}]*\})/);
+  if(m){
+    try{
+      var b=JSON.parse(m[1]);
+      var x=Number(b.x),y=Number(b.y),w=Number(b.w),h=Number(b.h);
+      if([x,y,w,h].every(function(n){return isFinite(n)&&n>=0;})){
+        // Tolerate percentages (0-100) in place of fractions; anything else is discarded.
+        if(Math.max(x,y,w,h)>1&&Math.max(x,y,w,h)<=100){x/=100;y/=100;w/=100;h/=100;}
+        if(w>0.005&&h>0.005&&x<1&&y<1&&x+w<=1.02&&y+h<=1.02){
+          out.box={x:x,y:y,w:Math.min(w,1-x),h:Math.min(h,1-y),label:String(b.label||'').slice(0,60)};
+        }
+      }
+    }catch(e){}
+  }
+  out.text=resp.replace(/\s*\[?ZOOM\]?\s*:\s*\x7b[^\n]*/g,' ').replace(/[ \t]+$/,'').trim();
+  return out;
+}
+// Cut in on the tech's photo around the box, ring the spot, and add it under Mike's reply.
+// A SMALL target (a pin header, a switch bank) is where a first-look box lands one part
+// off on a crowded board (measured 2026-12-17: transformer ringed as the capacitors next
+// to it). So small targets get a second, closer look at just that region before any ring
+// is drawn — and if the second look cannot find it, the cut is shown with NO ring.
+// The second look uses a lettered grid (A1..F6) drawn over the region: asked for raw
+// coordinates Mike was still a part off; asked which squares the part sits in, he was right.
+var MK_ZOOM_REFINE_SYS='You find one thing in a photo that has a labeled grid drawn over it (columns A-F left to right, rows 1-6 top to bottom; each cell shows its label in its top-left corner). Reply with ONLY one line of JSON: {"found":true,"cells":["C4","D4"]} listing every cell the thing itself covers (not its neighbors). If you cannot clearly see that exact thing, reply {"found":false}. Never guess.';
+function mkZoomShow(box,hint){
+  var src=window._mkZoomPhoto;if(!src||!box)return;
+  var im=new Image();
+  im.onload=function(){
+    try{
+      if(!im.naturalWidth||!im.naturalHeight)return;
+      var small=Math.max(box.w,box.h)<0.24;
+      var _rl=!window._mkZoomRefineAt||Date.now()-window._mkZoomRefineAt>4000;
+      if(small&&_rl&&typeof currentUser!=='undefined'&&currentUser&&currentUser.token){
+        window._mkZoomRefineAt=Date.now();
+        mkZoomRefine(im,box,hint).then(function(b2){mkZoomDraw(im,b2||box,!!b2,box.label);},function(){mkZoomDraw(im,box,false,box.label);});
+      }else{
+        mkZoomDraw(im,box,!small,box.label);
+      }
+    }catch(e){}
+  };
+  im.src=src;
+}
+// Second look: send only the region around the first box and ask where the part is in it.
+// Resolves to a box in whole-photo fractions, or null when it is not clearly there.
+function mkZoomRefine(im,box,hint){
+  return new Promise(function(resolve,reject){
+    try{
+      var W=im.naturalWidth,H=im.naturalHeight;
+      var bw=box.w*W,bh=box.h*H,cx=box.x*W+bw/2,cy=box.y*H+bh/2;
+      var side=Math.min(Math.min(W,H),Math.max(Math.max(bw,bh)*3,Math.min(W,H)*0.45));
+      var sx=Math.max(0,Math.min(W-side,cx-side/2)),sy=Math.max(0,Math.min(H-side,cy-side/2));
+      var px=Math.round(Math.min(1000,Math.max(500,side)));
+      var cv=document.createElement('canvas');cv.width=px;cv.height=px;
+      var g=cv.getContext('2d');g.imageSmoothingQuality='high';
+      g.drawImage(im,sx,sy,side,side,0,0,px,px);
+      var N=6,cs=px/N,fs=Math.round(px*0.026);
+      g.font='bold '+fs+'px sans-serif';g.textBaseline='top';g.strokeStyle='rgba(255,255,0,.9)';g.lineWidth=2;
+      for(var gi=0;gi<=N;gi++){g.beginPath();g.moveTo(gi*cs,0);g.lineTo(gi*cs,px);g.stroke();g.beginPath();g.moveTo(0,gi*cs);g.lineTo(px,gi*cs);g.stroke();}
+      for(var gr=0;gr<N;gr++){for(var gc=0;gc<N;gc++){g.fillStyle='rgba(0,0,0,.75)';g.fillRect(gc*cs+3,gr*cs+3,fs*1.7,fs*1.2);g.fillStyle='#ff0';g.fillText('ABCDEF'.charAt(gc)+(gr+1),gc*cs+6,gr*cs+5);}}
+      var b64=cv.toDataURL('image/jpeg',0.9).split(',')[1];
+      var what=(box.label||'the part')+(hint?'. It was described as: '+String(hint).replace(/\s+/g,' ').slice(0,300):'');
+      var ctrl=(typeof AbortController!=='undefined')?new AbortController():null;
+      var tid=setTimeout(function(){try{if(ctrl)ctrl.abort();}catch(e){}},20000);
+      fetch('/api/ai',{method:'POST',headers:{'Content-Type':'application/json'},signal:ctrl?ctrl.signal:undefined,
+        body:JSON.stringify({system:MK_ZOOM_REFINE_SYS,max_tokens:300,token:currentUser.token,
+          messages:[{role:'user',content:[{type:'image',source:{type:'base64',media_type:'image/jpeg',data:b64}},{type:'text',text:'Find this: '+what}]}]})})
+      .then(function(r){clearTimeout(tid);if(!r.ok)throw new Error('refine '+r.status);return r.json();})
+      .then(function(d){
+        var m=String((d&&d.response)||'').match(/\{[^{}]*\}/);
+        var j=m?JSON.parse(m[0]):null;
+        if(!j||j.found!==true||!Array.isArray(j.cells)||!j.cells.length)return resolve(null);
+        var c0=N,c1=-1,r0=N,r1=-1;
+        for(var ci=0;ci<j.cells.length;ci++){
+          var mm=String(j.cells[ci]).toUpperCase().match(/^([A-F])([1-6])$/);
+          if(!mm)return resolve(null);
+          var cc=mm[1].charCodeAt(0)-65,rr=Number(mm[2])-1;
+          if(cc<c0)c0=cc;if(cc>c1)c1=cc;if(rr<r0)r0=rr;if(rr>r1)r1=rr;
+        }
+        // More than a 3x3 block of squares is "somewhere over there", not a location.
+        if(c1-c0>2||r1-r0>2)return resolve(null);
+        resolve({x:(sx+c0/N*side)/W,y:(sy+r0/N*side)/H,w:((c1-c0+1)/N*side)/W,h:((r1-r0+1)/N*side)/H,label:box.label,grid:true});
+      })
+      .catch(function(e){clearTimeout(tid);reject(e);});
+    }catch(e){reject(e);}
+  });
+}
+function mkZoomDraw(im,box,ring,label){
+  try{
+    var W=im.naturalWidth,H=im.naturalHeight;
+    var bx=box.x*W,by=box.y*H,bw=box.w*W,bh=box.h*H;
+    var cx=bx+bw/2,cy=by+bh/2;
+    // Show the part with room around it: at least a third of the photo, never the whole thing.
+    var side=Math.max(Math.max(bw,bh)*2.2,Math.min(W,H)*0.34);
+    side=Math.min(side,Math.min(W,H));
+    var sx=Math.max(0,Math.min(W-side,cx-side/2)),sy=Math.max(0,Math.min(H-side,cy-side/2));
+    var out=Math.round(Math.min(900,Math.max(480,side)));
+    var cv=document.createElement('canvas');cv.width=out;cv.height=out;
+    var g=cv.getContext('2d');
+    g.imageSmoothingQuality='high';
+    g.drawImage(im,sx,sy,side,side,0,0,out,out);
+    if(ring){
+      var k=out/side;
+      var pad=box.grid?1.05:1.25;
+      var rx=Math.max(bw*k/2*pad,out*0.07),ry=Math.max(bh*k/2*pad,out*0.07);
+      var ex=(cx-sx)*k,ey=(cy-sy)*k;
+      g.beginPath();g.ellipse(ex,ey,rx,ry,0,0,Math.PI*2);
+      g.lineWidth=Math.max(6,out*0.012);g.strokeStyle='rgba(0,0,0,.65)';g.stroke();
+      g.lineWidth=Math.max(3,out*0.006);g.strokeStyle='#2DD4BF';g.stroke();
+    }
+    var url=cv.toDataURL('image/jpeg',0.88);
+    var cm=document.getElementById('chatMessages');if(!cm)return;
+    var wrap=document.createElement('div');
+    wrap.className='msg-agent v2-msg-mike';
+    wrap.setAttribute('data-mk-zoom',ring?'ring':'area');
+    var body=document.createElement('div');
+    body.className='text msg-bubble msg-bubble-agent';
+    body.style.padding='8px';
+    var pic=document.createElement('img');
+    pic.src=url;pic.alt='Zoomed view of your photo';
+    pic.style.cssText='display:block;width:100%;max-width:340px;border-radius:10px;cursor:zoom-in;';
+    pic.addEventListener('click',function(){try{openImgOverlay(url);}catch(e){}});
+    var cap=document.createElement('div');
+    cap.style.cssText='font-size:12px;color:#C8CBD8;margin-top:6px;';
+    cap.textContent=(ring?'About here':'Should be in this area')+(label?' — '+label:'')+'. Tap to enlarge.';
+    body.appendChild(pic);body.appendChild(cap);wrap.appendChild(body);
+    cm.appendChild(wrap);cm.scrollTop=cm.scrollHeight;
+  }catch(e){}
+}
+
 function clearChatAttach(){chatAttachment=null;document.getElementById("chatAttachPreview").style.display="none";}
 
 function checkAndLearn(resp){
@@ -12323,12 +12478,28 @@ async function sendChat(){
     try{
       var chatMime=sentMime(chatAttachment),chatB64=await blobToBase64(chatAttachment);
       chatMsg={role:'user',content:[{type:'image',source:{type:'base64',media_type:chatMime,data:chatB64}},{type:'text',text:text||'Look at this photo. If this is a part — identify it, read any part numbers or specs visible, then search for current pricing and availability from Grainger, Johnstone, or Ferguson. If this is an installation or system — tell me if it looks correct, flag any issues or safety concerns, and suggest any improvements.'}]};
+      try{window._mkZoomPhoto='data:'+chatMime+';base64,'+chatB64;}catch(_zp){}
     }catch(ae){chatMsg={role:'user',content:text};}
   }
   chatHistory.push(chatMsg);
   clearChatAttach();
   if(chatHistory.length>40)chatHistory=chatHistory.slice(-40); // Keep 40 in memory
   var apiHistory=chatHistory.slice(-10); // Send only last 10 to API for speed
+  // Photo zoom follow-up. The photo is swapped out of chatHistory once its turn ends (see
+  // THE MONEY LEAK below), so on "zoom in and show me" a message later Mike could not see
+  // it at all — that is the "can't crop into your photo" screenshot. When the tech asks to
+  // be SHOWN something within a few messages of his photo, send that photo again for this
+  // one turn only. chatHistory itself still holds just the short note.
+  try{
+    if(hadAttachment){window._mkZoomTurns=0;}
+    else if(window._mkZoomPhoto){
+      window._mkZoomTurns=(window._mkZoomTurns||0)+1;
+      if(text&&window._mkZoomTurns<=6&&MK_ZOOM_ASK_RE.test(text)){
+        var _zp2=String(window._mkZoomPhoto).match(/^data:([^;]+);base64,(.+)$/);
+        if(_zp2)apiHistory=apiHistory.slice(0,-1).concat([{role:'user',content:[{type:'image',source:{type:'base64',media_type:_zp2[1],data:_zp2[2]}},{type:'text',text:text}]}]);
+      }
+    }
+  }catch(_za){}
   showTyping();
   try{
     var langNote=LANG_MIKE[currentLang]||LANG_MIKE.en;
@@ -12384,13 +12555,18 @@ async function sendChat(){
     var _maxTok=_speakingNow?400:2048;
     if(_speakingNow){sysPrompt+='\n\nYOU ARE TALKING OUT LOUD on a call right now — talk like a real person on the phone, not an essay. Keep it to one to three sentences: lead with the answer, then stop. No lists or long lectures out loud. If there is more to it, ask "want me to walk you through it?" and let them say yes. Quick, natural, back-and-forth.';}
     else{sysPrompt+='\n\nKeep it tight: lead with the answer in the first sentence and keep the whole reply to a few sentences unless the tech asks you to walk them through it. No preamble, no safety lecture up front. If you genuinely need something, ask ONE question and stop — never end with a pile of questions.';}
+    // Photo zoom: while the tech's photo is still in what Mike can see, he may mark where a
+    // part is (the app cuts in on the photo and circles it) and must ask for a closer
+    // picture instead of guessing when he cannot make something out.
+    var _zoomOn=mkZoomPhotoInHistory(apiHistory);
+    if(_zoomOn){sysPrompt+=MK_ZOOM_PROMPT;}
     var response;
     // STREAMING: only the pure-text path streams (no web_search tool-use, no
     // attachment, not voice — those keep the proven non-stream callAI). On any
     // streaming failure we fall back to non-stream callAI so chat NEVER silently
     // dies. The optimistic user bubble + typing indicator already fired above, so
     // there is never a silent gap regardless of which path runs.
-    var _canStream=!needsSearch&&!hadAttachment&&!voiceMode&&(typeof ReadableStream!=='undefined');
+    var _canStream=!needsSearch&&!hadAttachment&&!voiceMode&&!_zoomOn&&(typeof ReadableStream!=='undefined');
     if(_canStream){
       try{
         var _live=beginLiveAgentBubble();
@@ -12415,7 +12591,10 @@ async function sendChat(){
     } else {
       response=await callAI(sysPrompt,apiHistory,_maxTok,needsSearch);
     }
-    hideTyping();response=checkAndLearn(response);response=checkAndSaveJob(response);appendMessage('agent',response);
+    hideTyping();response=checkAndLearn(response);response=checkAndSaveJob(response);
+    var _zoomBox=null;try{var _zt=mkZoomTake(response);response=_zt.text;_zoomBox=_zoomOn?_zt.box:null;}catch(_ze){}
+    appendMessage('agent',response);
+    if(_zoomBox){try{mkZoomShow(_zoomBox,response);}catch(_zs){}}
     // Mike just READ a data plate out loud in normal chat — that is the unit we are on, and
     // he has to still know it on the next message. Brandon sent a plate photo WITH a caption
     // (the auto plate-read above only fires on a photo with NO text), Mike answered "Bryant
@@ -15310,6 +15489,7 @@ function clearChat(){
   // globals, so starting a new chat left it armed and the very next unrelated question
   // got hijacked by the old thread's prompt — in a chat that visibly no longer existed.
   mpUnitClear();
+  window._mkZoomPhoto=null;window._mkZoomTurns=0; // the zoom photo belongs to the chat being cleared
   // Push 6 commit 6: archive-not-delete — preserve the current chat to localStorage
   // before clearing so users can recover it from the Chats history. archiveCurrentChat()
   // enriches the entry (id + title + type) and rebuilds Mike's conversation memory.

@@ -5562,6 +5562,49 @@ function loadMyCoachingHistory(){
       }).catch(function(){window._coachingLoading=false;}); // allow a retry next tick on transient failure
   }catch(e){}
 }
+// MIKE FOLLOWS UP (2026-12-22). When Mike could not answer a tech and the answer is found
+// later, a 'mike_note' event is written to that tech's own event history ({id,text}). The
+// next time he opens or returns to the app, Mike says it in the chat -- once. Delivery is
+// remembered on the phone (trz_note_<id>) and on the server ('mike_note_seen'), so a second
+// phone or a cleared browser does not replay it. Never interrupts a call, the camera, or a
+// reply that is still coming; it just waits for the next open.
+function checkMikeNotes(){
+  try{
+    if(!currentUser||!currentUser.token||window._mikeNotesBusy)return;
+    if((typeof voiceMode!=='undefined'&&voiceMode)||(typeof chatSending!=='undefined'&&chatSending))return;
+    var cam=document.getElementById('liveCameraOverlay');if(cam&&cam.style.display&&cam.style.display!=='none')return;
+    // A full-screen intro or sign-in screen would hide the chat -- the note would be spent unseen.
+    var onb=document.getElementById('onboardingOverlay');if(onb&&onb.classList.contains('show'))return;
+    var au=document.getElementById('authOverlay');if(au&&getComputedStyle(au).display!=='none')return;
+    window._mikeNotesBusy=true;
+    fetch('/api/events',{headers:{'Authorization':'Bearer '+currentUser.token}})
+      .then(function(r){return r.ok?r.json():{events:[]};})
+      .then(function(d){
+        window._mikeNotesBusy=false;
+        var ev=(d&&d.events)||[],seen={};
+        ev.forEach(function(e){if(e.type==='mike_note_seen'&&e.payload&&e.payload.note)seen[e.payload.note]=1;});
+        var notes=ev.filter(function(e){
+          if(e.type!=='mike_note'||!e.payload||!e.payload.id||typeof e.payload.text!=='string'||!e.payload.text.trim())return false;
+          if(seen[e.payload.id])return false;
+          try{if(localStorage.getItem('trz_note_'+e.payload.id))return false;}catch(_){}
+          return true;
+        }).reverse(); // history comes newest-first; say them oldest-first
+        if(!notes.length)return;
+        if((typeof voiceMode!=='undefined'&&voiceMode)||(typeof chatSending!=='undefined'&&chatSending))return;
+        if(typeof appendMessage!=='function'||typeof mpEnterChat!=='function')return;
+        mpEnterChat();
+        notes.forEach(function(e){
+          try{localStorage.setItem('trz_note_'+e.payload.id,'1');}catch(_){}
+          var t=String(e.payload.text).slice(0,2000);
+          appendMessage('agent',t);
+          try{if(typeof chatHistory!=='undefined'&&chatHistory&&chatHistory.push)chatHistory.push({role:'assistant',content:t});}catch(_){}
+          recordEvent('mike_note_seen',{note:e.payload.id});
+        });
+      }).catch(function(){window._mikeNotesBusy=false;});
+  }catch(e){}
+}
+window.addEventListener('load',function(){setTimeout(checkMikeNotes,3000);});
+document.addEventListener('visibilitychange',function(){if(document.visibilityState==='visible')setTimeout(checkMikeNotes,800);});
 
 function isAccessAllowed(){
   // PAYWALL TEMPORARILY DISABLED — every logged-in user gets full access.

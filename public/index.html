@@ -14689,7 +14689,7 @@ async function mpWarrantyRun(u){
           +"site before you quote it)\" — a tech is about to tell a customer what they owe.\n";
       }
       function decodeUnitDate(brand, serial){
-        var b=String(brand||'').toLowerCase(), sn=String(serial||'').trim().toUpperCase();
+        var b=String(brand||'').toLowerCase(), sn=String(serial||'').toUpperCase().replace(/[\s-]/g,'');
         if(!sn) return null;
         // TRANE / AMERICAN STANDARD — same plants, same scheme.
         // 2010 onward: positions 1-2 = year, 3-4 = week.
@@ -14701,11 +14701,56 @@ async function mpWarrantyRun(u){
           if(m){
             var yy=parseInt(m[1],10), wk=parseInt(m[2],10);
             var year=2000+yy;
-            if(year>=2010 && year<=(new Date().getFullYear()+1) && wk>=1 && wk<=53){
-              return {year:year, week:wk, brand:'Trane/American Standard',
+            if(year>=2010 && year<=new Date().getFullYear() && wk>=1 && wk<=53){
+              return {year:year, week:wk, when:'week '+wk, brand:'Trane/American Standard',
                       source:'positions 1-2 year, 3-4 week (2010+ scheme)'};
             }
           }
+          return null;
+        }
+        // OTHER BRANDS (2026-12-22) -- same rules as SERIAL_DATE_RULES, in code, so the warranty path and
+        // the chat give the same age. Each rule only fires on the exact serial shape, a valid week/month,
+        // and a year inside the era the rule is published for; anything else stays unknown.
+        var NOW_Y=new Date().getFullYear();
+        var MON={A:'January',B:'February',C:'March',D:'April',E:'May',F:'June',G:'July',H:'August',J:'September',K:'October',L:'November',M:'December'};
+        var MNAME=['January','February','March','April','May','June','July','August','September','October','November','December'];
+        function yr2(yy){ var y=2000+yy; return y>NOW_Y ? y-100 : y; }
+        function has(){ for(var i=0;i<arguments.length;i++){ if(b.indexOf(arguments[i])!==-1) return true; } return false; }
+        var x, Y, W;
+        if(has('carrier','bryant','payne')){
+          x=sn.match(/^(\d{2})(\d{2})[A-Z]\d/);
+          if(x){ W=parseInt(x[1],10); Y=yr2(parseInt(x[2],10));
+            if(W>=1&&W<=53&&Y>=1980) return {year:Y, week:W, when:'week '+W, brand:'Carrier/Bryant/Payne', source:'positions 1-2 week, 3-4 year'}; }
+          return null;
+        }
+        if(has('lennox')){
+          x=sn.match(/^\d{2}(\d{2})([A-HJ-M])\d/);
+          if(x){ Y=yr2(parseInt(x[1],10));
+            if(Y>=1973) return {year:Y, when:MON[x[2]], brand:'Lennox', source:'positions 3-4 year, letter in position 5 month'}; }
+          return null;
+        }
+        if(has('goodman','amana')){
+          x=sn.match(/^(\d{2})(\d{2})\d{6}$/);
+          if(x){ Y=yr2(parseInt(x[1],10)); W=parseInt(x[2],10);
+            if(W>=1&&W<=12&&Y>=2004) return {year:Y, when:MNAME[W-1], brand:'Goodman/Amana', source:'positions 1-2 year, 3-4 month'}; }
+          return null;
+        }
+        if(has('rheem','ruud')){
+          x=sn.match(/^[A-Z](\d{2})(\d{2})\d{5}$/);
+          if(x){ W=parseInt(x[1],10); Y=yr2(parseInt(x[2],10));
+            if(W>=1&&W<=53&&Y>=2004) return {year:Y, week:W, when:'week '+W, brand:'Rheem/Ruud', source:'positions 2-3 week, 4-5 year'}; }
+          return null;
+        }
+        if(has('york','coleman','luxaire')){
+          x=sn.match(/^[A-Z](\d)([A-HJ-M])(\d)\d{6}$/);
+          if(x){ Y=2000+parseInt(x[1]+x[3],10);
+            if(Y>=2004&&Y<=NOW_Y) return {year:Y, when:MON[x[2]], brand:'York/Coleman/Luxaire', source:'positions 2 and 4 year, letter in position 3 month'}; }
+          return null;
+        }
+        if(has('heil','tempstar','comfortmaker','arcoaire','day & night','day and night')||/\bicp\b/.test(b)){
+          x=sn.match(/^[A-Z](\d{2})(\d{2})\d{5}$/);
+          if(x){ Y=yr2(parseInt(x[1],10)); W=parseInt(x[2],10);
+            if(W>=1&&W<=53&&Y>=2004) return {year:Y, week:W, when:'week '+W, brand:'Heil/Tempstar/Comfortmaker', source:'positions 2-3 year, 4-5 week'}; }
           return null;
         }
         return null;   // every other brand: unknown, and unknown stays silent
@@ -14751,7 +14796,7 @@ async function mpWarrantyRun(u){
               "REFERENCE (fold into the verdict, do not recite as a list):\n"+
               termsInstruction(u.brand||d.brandLabel)+
               (_datedA
-                ? ("MANUFACTURE DATE, ALREADY DECODED IN CODE — week "+_datedA.week+" of "+_datedA.year+" ("+_datedA.brand+", "+_datedA.source+"). Use it. Do NOT re-derive it from the serial and do NOT contradict it.\n"
+                ? ("MANUFACTURE DATE, ALREADY DECODED IN CODE — "+_datedA.when+" of "+_datedA.year+" ("+_datedA.brand+", "+_datedA.source+"). Use it. Do NOT re-derive it from the serial and do NOT contradict it.\n"
                    +"Line 1 (bold): start with \"Not registered —\" then the call: IN or OUT of the base parts term today, and roughly when it runs/ran out.\n")
                 : "You do NOT know this unit's manufacture date. Say NOTHING about its age or year.\n"
                   +"Line 1 (bold): start with \"Not registered —\" then the published base terms in one phrase, and that you need the install date to call in-or-out.\n")+
@@ -14820,7 +14865,7 @@ async function mpWarrantyRun(u){
               "\n\nANSWER FORMAT — two lines, no preamble. A technician is standing at the unit.\n"+
               termsInstruction(u.brand||d.brandLabel)+
               (_datedB
-                ? ("2) MANUFACTURE DATE, ALREADY DECODED IN CODE — week "+_datedB.week+" of "+_datedB.year+" ("+_datedB.brand+", "+_datedB.source+"). State that date if age is relevant. Do NOT re-derive it and do NOT contradict it.\n")
+                ? ("2) MANUFACTURE DATE, ALREADY DECODED IN CODE — "+_datedB.when+" of "+_datedB.year+" ("+_datedB.brand+", "+_datedB.source+"). State that date if age is relevant. Do NOT re-derive it and do NOT contradict it.\n")
                 : "2) You do NOT know this unit's manufacture date. Say NOTHING about its age, its year, or whether coverage has expired. Answer only the published terms.\n")+
               "Label these as the manufacturer's published terms, not a lookup on this unit. Do not repeat what the registry already reported. No safety preamble.";
             var _q="Unit: "+(u.brand||'')+" "+(d.model||u.model||'')+", serial "+u.serial+

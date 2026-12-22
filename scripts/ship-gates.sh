@@ -10,7 +10,7 @@ no(){ printf "  ✗ %-34s %s\n" "$1" "${2:-}"; RC=1; }
 # Baselines. These are the counts on a known-good tree; drift means something was
 # deleted or duplicated by an edit that looked unrelated.
 declare -a NAMES=(parseJSON renderDiagCards JOB_SAVED 'data-lucide=')
-declare -a WANT=(4 2 6 29)
+declare -a WANT=(4 2 7 29)
 BRACE_WANT=-1
 
 node --check index.js >/dev/null 2>&1 && ok "node --check index.js" || no "node --check index.js" "SYNTAX ERROR"

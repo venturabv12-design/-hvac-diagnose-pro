@@ -369,7 +369,21 @@ async function requireAdminOrOwner(req, res, next) {
     if (u.role === 'owner') {
       const company = (u.company || '').trim();
       if (!company) return res.status(403).json({ error: 'Owner account has no company set' });
-      req.scope = { role: 'owner', all: false, company };
+      req.scope = { role: 'owner', all: false, company, applied: false };
+      // DEFAULT-DENY. An owner response only leaves the server if the handler went
+      // through scopeCompanyFilter()/scopeUserIds(). /api/admin/audit shipped without
+      // any company filter and would have handed one company's owner every other
+      // company's tech conversations; a comment saying "routes MUST honour req.scope"
+      // did not stop that. This does: a route that forgets is refused, not leaked.
+      const _json = res.json.bind(res);
+      res.json = (body) => {
+        if (!req.scope.applied && res.statusCode < 400) {
+          console.error(`[TENANT GUARD] ${req.method} ${req.path} answered an owner without applying company scope — refused`);
+          res.status(500);
+          return _json({ error: 'Not available for company accounts yet' });
+        }
+        return _json(body);
+      };
       return next();
     }
     return res.status(403).json({ error: 'Access denied' });
@@ -377,6 +391,24 @@ async function requireAdminOrOwner(req, res, next) {
     console.error('Admin/owner check error:', err.message);
     res.status(500).json({ error: 'Authorization check failed' });
   }
+}
+
+// The ONLY two ways a requireAdminOrOwner route may narrow its data. Both read the
+// company from req.scope (set from the DB by verified JWT) — never from the client.
+// Admin: no restriction. Owner: their company only.
+function scopeCompanyFilter(req) {
+  if (req.scope.all) return '';
+  req.scope.applied = true;
+  return `&company=eq.${encodeURIComponent(req.scope.company)}`;
+}
+// Returns null for admin (no restriction) or the array of user ids in the owner's
+// company. Fails CLOSED: if the roster lookup fails, the owner sees nobody.
+async function scopeUserIds(req) {
+  if (req.scope.all) return null;
+  req.scope.applied = true;
+  const techs = await supabase('GET', 'users', null,
+    `?select=id&company=eq.${encodeURIComponent(req.scope.company)}`);
+  return (techs || []).map(t => t.id).filter(Boolean);
 }
 
 // ── INPUT VALIDATION HELPERS ──────────────────────────────────────────────────
@@ -1418,10 +1450,23 @@ app.post('/api/auth/profile', authenticateToken, async (req, res) => {
     // endpoint enforces the same allowlist; the profile path must too, or any
     // authenticated user can PATCH role:'admin' and reach the admin panel.
     const safeRoles = ['contractor', 'homeowner', 'technician'];
+    // TENANT LOCK. An owner's dashboard is scoped by THEIR company value, so an owner
+    // who could retype it to another shop's name would be looking at that shop's crew
+    // on the next request. Owners/admins cannot change their own company or role here —
+    // only /api/admin/set-owner (super-admin) can. If the role can't be confirmed, the
+    // company/role change is dropped rather than risked.
+    let _privileged = true;
+    if (updates.company !== undefined || updates.role !== undefined) {
+      const me = await supabase('GET', 'users', null,
+        `?email=eq.${encodeURIComponent(req.user.email)}&select=role`);
+      if (me && me[0]) _privileged = (me[0].role === 'owner' || me[0].role === 'admin');
+    }
+    const _company = (typeof updates.company === 'string')
+      ? updates.company.replace(/[<>]/g, '').trim().slice(0, 120) : undefined;
     const allowed = {
       name: updates.name ? updates.name.replace(/[<>]/g, '') : undefined,
-      company: updates.company,
-      role: safeRoles.includes(updates.role) ? updates.role : undefined,
+      company: _privileged ? undefined : _company,
+      role: (!_privileged && safeRoles.includes(updates.role)) ? updates.role : undefined,
       epa_cert: updates.epaCert,
       nate_cert: updates.nateCert,
       years_experience: updates.yearsExperience,
@@ -1750,10 +1795,15 @@ app.post('/api/flag-answer', authenticateToken, async (req, res) => {
 app.get('/api/admin/audit', authenticateToken, requireAdminOrOwner, async (req, res) => {
   if (!SUPABASE_URL) return res.json({ flags: [], feedback: [], recent: [] });
   const limit = Math.min(parseInt(req.query.limit, 10) || 50, 200);
+  // Owner: only their own crew's questions/answers/flags, and only their crew's names.
+  const ids = await scopeUserIds(req);
+  if (ids && !ids.length) return res.json({ flags: [], feedback: [], recent: [] });
+  const userFilter = ids ? `&user_id=in.(${ids.map(encodeURIComponent).join(',')})` : '';
   const rows = await supabase('GET', 'events', null,
-    `?type=in.(answer_flag,feedback,mike_ask,mike_answer)&select=id,user_id,type,payload,created_at&order=created_at.desc&limit=${limit * 6}`);
+    `?type=in.(answer_flag,feedback,mike_ask,mike_answer)&select=id,user_id,type,payload,created_at&order=created_at.desc&limit=${limit * 6}${userFilter}`);
   if (rows === null) return res.status(500).json({ error: 'Database error' });
-  const users = await supabase('GET', 'users', null, '?select=id,name,email&limit=500') || [];
+  const users = await supabase('GET', 'users', null,
+    `?select=id,name,email&limit=500${scopeCompanyFilter(req)}`) || [];
   const who = Object.fromEntries(users.map(u => [u.id, u.name || u.email]));
   const shape = r => ({ id: r.id, tech: who[r.user_id] || 'unknown', at: r.created_at, ...(r.payload || {}) });
   res.json({
@@ -1778,7 +1828,7 @@ app.get('/api/admin/users', authenticateToken, requireAdminOrOwner, async (req, 
   try {
     if (!SUPABASE_URL) return res.json({ users: [] });
     let q = '?select=id,name,email,company,role,plan,usage_count,created_at,trial_start,last_login&order=created_at.desc&limit=500';
-    if (!req.scope.all) q += `&company=eq.${encodeURIComponent(req.scope.company)}`; // owner: ONLY their company
+    q += scopeCompanyFilter(req); // owner: ONLY their company
     const users = await supabase('GET', 'users', null, q);
     res.json({ users: users || [] });
   } catch(err) {
@@ -2307,11 +2357,9 @@ app.get('/api/events', authenticateToken, async (req, res) => {
 app.get('/api/admin/events', authenticateToken, requireAdminOrOwner, async (req, res) => {
   if (!SUPABASE_URL) return res.json({ events: [] });
   let userFilter = '';
-  if (!req.scope.all) {
-    // owner: restrict events to techs in their company (data isolation)
-    const techs = await supabase('GET', 'users', null,
-      `?select=id&company=eq.${encodeURIComponent(req.scope.company)}`);
-    const ids = (techs || []).map(t => t.id).filter(Boolean);
+  // owner: restrict events to techs in their company (data isolation)
+  const ids = await scopeUserIds(req);
+  if (ids) {
     if (!ids.length) return res.json({ events: [] });
     userFilter = `&user_id=in.(${ids.map(encodeURIComponent).join(',')})`;
   }

@@ -5562,6 +5562,49 @@ function loadMyCoachingHistory(){
       }).catch(function(){window._coachingLoading=false;}); // allow a retry next tick on transient failure
   }catch(e){}
 }
+// MIKE FOLLOWS UP (2026-12-22). When Mike could not answer a tech and the answer is found
+// later, a 'mike_note' event is written to that tech's own event history ({id,text}). The
+// next time he opens or returns to the app, Mike says it in the chat -- once. Delivery is
+// remembered on the phone (trz_note_<id>) and on the server ('mike_note_seen'), so a second
+// phone or a cleared browser does not replay it. Never interrupts a call, the camera, or a
+// reply that is still coming; it just waits for the next open.
+function checkMikeNotes(){
+  try{
+    if(!currentUser||!currentUser.token||window._mikeNotesBusy)return;
+    if((typeof voiceMode!=='undefined'&&voiceMode)||(typeof chatSending!=='undefined'&&chatSending))return;
+    var cam=document.getElementById('liveCameraOverlay');if(cam&&cam.style.display&&cam.style.display!=='none')return;
+    // A full-screen intro or sign-in screen would hide the chat -- the note would be spent unseen.
+    var onb=document.getElementById('onboardingOverlay');if(onb&&onb.classList.contains('show'))return;
+    var au=document.getElementById('authOverlay');if(au&&getComputedStyle(au).display!=='none')return;
+    window._mikeNotesBusy=true;
+    fetch('/api/events',{headers:{'Authorization':'Bearer '+currentUser.token}})
+      .then(function(r){return r.ok?r.json():{events:[]};})
+      .then(function(d){
+        window._mikeNotesBusy=false;
+        var ev=(d&&d.events)||[],seen={};
+        ev.forEach(function(e){if(e.type==='mike_note_seen'&&e.payload&&e.payload.note)seen[e.payload.note]=1;});
+        var notes=ev.filter(function(e){
+          if(e.type!=='mike_note'||!e.payload||!e.payload.id||typeof e.payload.text!=='string'||!e.payload.text.trim())return false;
+          if(seen[e.payload.id])return false;
+          try{if(localStorage.getItem('trz_note_'+e.payload.id))return false;}catch(_){}
+          return true;
+        }).reverse(); // history comes newest-first; say them oldest-first
+        if(!notes.length)return;
+        if((typeof voiceMode!=='undefined'&&voiceMode)||(typeof chatSending!=='undefined'&&chatSending))return;
+        if(typeof appendMessage!=='function'||typeof mpEnterChat!=='function')return;
+        mpEnterChat();
+        notes.forEach(function(e){
+          try{localStorage.setItem('trz_note_'+e.payload.id,'1');}catch(_){}
+          var t=String(e.payload.text).slice(0,2000);
+          appendMessage('agent',t);
+          try{if(typeof chatHistory!=='undefined'&&chatHistory&&chatHistory.push)chatHistory.push({role:'assistant',content:t});}catch(_){}
+          recordEvent('mike_note_seen',{note:e.payload.id});
+        });
+      }).catch(function(){window._mikeNotesBusy=false;});
+  }catch(e){}
+}
+window.addEventListener('load',function(){setTimeout(checkMikeNotes,3000);});
+document.addEventListener('visibilitychange',function(){if(document.visibilityState==='visible')setTimeout(checkMikeNotes,800);});
 
 function isAccessAllowed(){
   // PAYWALL TEMPORARILY DISABLED — every logged-in user gets full access.
@@ -12539,6 +12582,24 @@ async function sendChat(){
     var needsSearch=hadAttachment||!!(text&&text.match(
       /price|cost|how much|availability|where to buy|where (can|do) i (get|buy|find|grab|pick)|near me|nearest|supply (house|shop|store|counter)|wholesaler|distributor|warrant|recall|bulletin|tax credit|rebate|current code|regulation|2025|2026|error code|fault code|model number|serial number|part number|cross.?ref|discontinued|latest model|new equipment|current price|in stock|lead time|ship|weather|temperature|temp outside|outdoor temp|ambient|what.?s it|how hot|how cold|degrees|fahrenheit|celsius|climate|forecast|condition|pressure|superheat|subcool|charging|refrigerant|outside|right now|today|tonight|current/i
     ));
+    // PART-NUMBER LOOKUP (2026-12-22). A branch GM asked "what American Standard furnaces
+    // use part IS20464-6223" and Mike answered from memory ("not going to guess") because
+    // the list above only knew the words "part number" / "cross-ref" — a bare "part" or a
+    // part number typed by itself left search OFF. Same question with search ON returns the
+    // right part (Honeywell switch = Trane D345654P01 / SWT03924). So: anything shaped like
+    // a part or model number (2+ letters, 4+ digits, 7+ chars), or any talk of parts,
+    // turns search on; and when a number comes with a parts question, Mike is told for that
+    // one turn to look it up himself and how to lay the answer out.
+    // A candidate is 7+ chars of letters/digits/dashes with (1+ letter and 4+ digits) or (3+ letters and
+    // 3+ digits). Readings with a unit stuck on the end (1200cfm, 60000BTU, 208-230v) are not part numbers.
+    var _partToks=(text?(text.match(/\b[A-Z0-9][A-Z0-9-]{5,}[A-Z0-9]\b/gi)||[]):[]).filter(function(t){var nl=(t.match(/[A-Z]/gi)||[]).length,nd=(t.match(/[0-9]/g)||[]).length;if(/^[0-9-]+[A-Z]+$/i.test(t))return false;return (nl>=1&&nd>=4)||(nl>=3&&nd>=3);});
+    var _partTok=_partToks.length>0;
+    var _partWords=!!(text&&/\bparts?\b|\bp\/n\b|supersed|interchang|compatible with|replacement for/i.test(text));
+    // The lookup instruction only fires when the number comes with a parts question, or the message is
+    // little more than the number itself -- a model number inside a diagnostic question must not get it.
+    var _partAsk=_partWords||!!(text&&(/replaces|cross.?ref|\bfits?\b|what (furnaces?|units?|models?|air handlers?|condensers?|heat pumps?) (use|take)/i.test(text)||text.split(/\s+/).length<=4));
+    if(_partTok||_partWords) needsSearch=true;
+    if(_partTok&&_partAsk) sysPrompt+='\n\nPART NUMBER LOOKUP: the tech gave you what looks like a part number. If it is really a unit model number and he is asking about the unit, ignore this block and answer his question. Otherwise search that exact number before you answer -- never answer a part number from memory, and never send him to a website to look it up himself; you look it up. Lead with what the part is in plain words. Then the OEM number and any numbers it supersedes or is superseded by. Then what it fits -- the equipment series or model numbers the listings actually name -- and say which listing. If listings disagree on a rating (pressure setpoint, MFD, voltage, ohms), say so in one line and tell him to match the rating printed on the old part. If the search finds nothing for that exact number, say that plainly and ask him to read it off the part again. Keep it short -- he is on a job.';
     // Quick-action follow-through: an action had Mike open with a question (e.g. AHRI).
     // When the tech answers, force the real work — flip search on and add a hidden,
     // turn-only directive so Mike actually does it instead of estimating or telling the

@@ -328,6 +328,16 @@
            Inventing a name is worse than using none, so say that part out loud too. */
         var _full = ((window.currentUser && window.currentUser.name) || '').trim();
         var _first = _full ? _full.split(/\s+/)[0] : '';
+        /* ONE NAME, NOT TWO. Brandon, 2026-12-23: on a locked-phone call Mike said "my bad,
+           that's William I'm talking to, not Brandon" -- it read like another user's data.
+           It was his own phone: the saved "what should I call you" name (William) rides in
+           the profile block of the persona, while this line named him from the account
+           (Brandon). Use the same name the profile block uses, account name as fallback. */
+        try {
+          var _pf = (typeof window.getUserMemoryProfile === 'function') ? window.getUserMemoryProfile() : null;
+          var _nick = _pf && _pf.firstName ? String(_pf.firstName).trim() : '';
+          if (_nick && _nick.toLowerCase() !== 'tech') _first = _nick;
+        } catch (_) {}
         var _who = _first
           ? ('\n\nYou are speaking with ' + _first + '. That is his name — use it naturally, '
              + 'the way you would on a real call. NEVER use any other name for him, and never '

@@ -42,7 +42,7 @@
     if(!/[?&]ear=1\b/.test(location.search))return;
     window.MIKE_EAR_ENABLED=true;
     var t=document.createElement('script');
-    t.src='/mike-ear.js?v=36';
+    t.src='/mike-ear.js?v=37';
     document.head.appendChild(t);
   }catch(e){}
 })();
@@ -15615,7 +15615,7 @@ function clearChat(){
   // before clearing so users can recover it from the Chats history. archiveCurrentChat()
   // enriches the entry (id + title + type) and rebuilds Mike's conversation memory.
   try{archiveCurrentChat();}catch(_){}
-  var firstName=escapeHtml((currentUser&&currentUser.name)?currentUser.name.split(' ')[0]:'there');
+  var firstName=escapeHtml(((getUserMemoryProfile()||{}).firstName)||((currentUser&&currentUser.name)?currentUser.name.split(' ')[0]:'')||'there');
   // Greeting tailored per-language so non-English techs still feel addressed by Mike.
   var greetings={
     en:"Hey "+firstName+", it's Mike. What are you working on?",
@@ -15655,7 +15655,7 @@ async function newChat(){
   var cm=document.getElementById('chatMessages');
   if(cm)cm.scrollTop=0;
   if(typeof cameraActive!=='undefined'&&cameraActive){
-    var firstName=escapeHtml((currentUser&&currentUser.name)?currentUser.name.split(' ')[0]:'there');
+    var firstName=escapeHtml(((getUserMemoryProfile()||{}).firstName)||((currentUser&&currentUser.name)?currentUser.name.split(' ')[0]:'')||'there');
     var greetings={
       en:"Hey "+firstName+", it's Mike. What are you working on?",
       es:"Hola "+firstName+", soy Mike. ¿En qué estás trabajando?",

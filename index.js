@@ -914,21 +914,47 @@ function logUsage(userId, type, payload = {}) {
 // `summary` (always injected) + structured `facts` (name, region, brands, tone…). Episodic recall +
 // the ADD/UPDATE/DELETE reconcile loop are Phase 2/3.
 async function getUserMemory(uid) {
+  const row = await getUserMemoryRow(uid);
+  return row ? row.mem : null;
+}
+
+// THE TECH'S NAME COMES FROM HIS ACCOUNT, NEVER FROM THE CHAT (2026-12-23, Brandon).
+// The memory step once heard "William" in a chat on Brandon's account and renamed him in memory;
+// from then on Mike was told "Brandon" by the app and "William" by his own memory, and said the
+// mix-up out loud on a call — which reads like another tech's data. The account is the only
+// source of the name: the name he saved in his profile, else the first word of users.name.
+function accountFirstName(row) {
+  try {
+    const prof = (row && row.profile) || {};
+    const nick = typeof prof.firstName === 'string' ? prof.firstName.trim() : '';
+    if (nick && nick.toLowerCase() !== 'tech') return nick.split(/\s+/)[0].slice(0, 40);
+    const full = typeof (row && row.name) === 'string' ? row.name.trim() : '';
+    return full ? full.split(/\s+/)[0].slice(0, 40) : '';
+  } catch { return ''; }
+}
+async function getUserMemoryRow(uid) {
   if (!uid) return null;
   try {
-    const rows = await supabase('GET', 'users', null, `?id=eq.${encodeURIComponent(uid)}&select=profile`);
-    const prof = Array.isArray(rows) && rows[0] ? (rows[0].profile || {}) : {};
-    return prof.mikeMemory || null;
+    const rows = await supabase('GET', 'users', null, `?id=eq.${encodeURIComponent(uid)}&select=profile,name`);
+    const row = Array.isArray(rows) && rows[0] ? rows[0] : null;
+    const prof = row ? (row.profile || {}) : {};
+    return { mem: prof.mikeMemory || null, name: accountFirstName(row) };
   } catch { return null; }
 }
 
 // Build the context Mike sees at the START of every call/chat — "what you already know about this tech."
-function buildMemoryContext(mem) {
+function buildMemoryContext(mem, accountName) {
   if (!mem || (!mem.summary && !(mem.facts && Object.keys(mem.facts).length))) return '';
   let out = '\n\n=== WHAT YOU ALREADY KNOW ABOUT THIS TECH (your memory of him) ===\n'
     + 'Use this to talk like a partner who remembers him — pick up where you left off, catch callbacks '
     + '("weren\'t we on a similar unit the other day?"). Never re-introduce yourself to a tech you know. '
     + 'Do not recite this back verbatim; just know it.\n';
+  if (accountName) {
+    mem = Object.assign({}, mem, { facts: Object.assign({}, mem.facts || {}, { name: accountName }) });
+    out += 'HIS NAME IS ' + accountName + ' — that comes from his account and is the only name for him. '
+      + 'If anything below calls him by a different name, that note is wrong: ignore the other name, '
+      + 'treat those notes as being about ' + accountName + ', and never mention a name mix-up to him.\n';
+  }
   if (mem.facts && Object.keys(mem.facts).length) out += 'Facts: ' + JSON.stringify(mem.facts) + '\n';
   if (mem.summary) out += 'Recent history: ' + mem.summary + '\n';
   // THEIR Mike: durable work-style rules this tech has asked for ("shorter answers", "skip the
@@ -1085,7 +1111,16 @@ async function logOutcome(uid, parsed, ref) {
 async function updateUserMemory(uid, userText, assistantText) {
   if (!uid || !userText) return;
   try {
-    const prior = await getUserMemory(uid) || { summary: '', facts: {} };
+    const _row = await getUserMemoryRow(uid);
+    const prior = (_row && _row.mem) || { summary: '', facts: {} };
+    const _acctName = (_row && _row.name) || '';
+    const _nameRule = _acctName
+      ? ' THE TECH\'S NAME IS ' + _acctName + ' — it comes from his account. Always write facts.name as "'
+        + _acctName + '" and never change it because of anything said in the chat. Any other name that '
+        + 'comes up (a coworker, a customer, someone he is joking about, another person using his phone) '
+        + 'is a different person, not a new name for the tech. If the CURRENT memory calls the tech by a '
+        + 'different name, rewrite it to say ' + _acctName + ' and drop any note about a name mix-up.'
+      : '';
     const reflectSys = 'You maintain a running memory of an HVAC technician for their AI assistant "Mike". '
       + 'Given the CURRENT memory and the LATEST exchange, return ONLY compact JSON: '
       + '{"summary": "<=900 chars, rolling natural-language summary of who this tech is and what has been '
@@ -1095,7 +1130,7 @@ async function updateUserMemory(uid, userText, assistantText) {
       + '\'keep answers short\', \'skip beginner safety preambles (20-yr vet)\', \'more help selling\'. Add one '
       + 'ONLY when the tech gives direct feedback or a clear preference about Mike himself; carry existing rules '
       + 'forward unless contradicted; NEVER add rules that weaken safety call-outs, honesty, or pricing conduct"]}. '
-      + 'Keep only durable, useful facts. No prose outside the JSON.';
+      + 'Keep only durable, useful facts. No prose outside the JSON.' + _nameRule;
     const reflectBody = {
       model: PRIMARY_MODEL, // overridden per-hop by callModelWithFailover
       // 1600 not 700: Claude 5 thinks by default and thinking counts against
@@ -1119,6 +1154,8 @@ async function updateUserMemory(uid, userText, assistantText) {
     const raw = (data.content || []).filter(b => b.type === 'text').map(b => b.text).join('').trim();
     const m = raw.match(/\{[\s\S]*\}/); if (!m) return;
     let next; try { next = JSON.parse(m[0]); } catch { return; }
+    // The account decides the name, whatever the model wrote.
+    if (_acctName && next && next.facts && typeof next.facts === 'object') next.facts.name = _acctName;
     const mikeMemory = {
       summary: typeof next.summary === 'string' ? next.summary.slice(0, 1000) : (prior.summary || ''),
       facts: (next.facts && typeof next.facts === 'object') ? next.facts : (prior.facts || {}),
@@ -1128,6 +1165,7 @@ async function updateUserMemory(uid, userText, assistantText) {
         : (Array.isArray(prior.workstyle) ? prior.workstyle : []),
       updated_at: new Date().toISOString(),
     };
+    if (_acctName) mikeMemory.facts = Object.assign({}, mikeMemory.facts, { name: _acctName });
     // MERGE-safe write: read the whole profile, set only mikeMemory, write it back intact.
     const rows = await supabase('GET', 'users', null, `?id=eq.${encodeURIComponent(uid)}&select=profile`);
     const prof = (Array.isArray(rows) && rows[0] && rows[0].profile) ? rows[0].profile : {};
@@ -4293,7 +4331,7 @@ app.post('/api/ai', aiLimiter, async (req, res) => {
     // MIKE MEMORY: what he already knows about THIS tech, injected into the per-message tail
     // (never the cached base). One memory serves web chat AND the native voice call (both here).
     let _memContext = '';
-    try { if (_askUid) _memContext = buildMemoryContext(await getUserMemory(_askUid)); } catch {}
+    try { if (_askUid) { const _mr = await getUserMemoryRow(_askUid); if (_mr) _memContext = buildMemoryContext(_mr.mem, _mr.name); } } catch {}
     // HARD FACT-GUARDS (2026-10-05, run-2 exam): three recurring confident-wrong patterns
     // that survive the citation rules because no excerpt is involved. Small and uncached.
     const _factGuards = '\n\nHARD RULES: (1) Never state a flat gram threshold (e.g. "100 g per circuit") for A2L leak-detection or charge-limit requirements — those limits depend on the standard (UL 60335-2-40 / ASHRAE 15.2) and the room size; if you do not have the exact table in front of you, say so and point to the unit\'s install manual. (2) Never recommend a hard-start kit while liquid refrigerant in the compressor is suspected (slugging, flood-back, flooded start, liquid at the compressor) — the liquid problem gets corrected first, full stop. (3) Never judge a head pressure "healthy/normal/fine" from the psig number alone — convert it to saturated condensing temperature, compare to ambient plus a typical approach, and show that math. (4) Never assert what a MODEL NUMBER implies — single- vs two-stage, capacity/tonnage, fuel type, efficiency, series facts — from memory alone. A model line recalled wrong sends the tech chasing hardware that does not exist and tells a customer the wrong unit was installed. With a model number in play, verify against the unit\'s own data plate, wiring diagram, or board labels in the photos, or a web search of the OEM spec sheet, BEFORE asserting; with none available, say exactly what you need to confirm ("send me the board" / "let me pull the spec sheet") instead of asserting. If what the tech reports seeing — a terminal, a switch, a label — contradicts your recollection of the model line, the hardware in front of them wins: ask to see it, never argue from memory.';
